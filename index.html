@@ -238,6 +238,12 @@ dialog::backdrop { background: rgba(0, 0, 0, .45); }
 /* While a popup is open the page behind it must not scroll. The popup itself
    scrolls if the keyboard leaves it too little room. */
 html:has(dialog[open]) { overflow: hidden; }
+/* Popups you type into sit near the top, where the keyboard never reaches,
+   so they don't jump when it opens. */
+#editDialog, #nameDialog {
+  margin-top: calc(env(safe-area-inset-top) + 24px);
+  margin-bottom: auto;
+}
 dialog {
   max-height: calc(100dvh - 24px);
   overflow-y: auto;
@@ -407,7 +413,6 @@ let lastRaw = null;  // what this page last read from / wrote to storage
 let data = load();
 let current = null; // the open list, or null on the home screen
 let items = [];     // current.items
-if (!localStorage.getItem(KEY)) save(); // keep migrated ids stable
 
 function load() {
   try {
@@ -425,20 +430,94 @@ function load() {
   return d;
 }
 
-function save() {
-  if (current) current.items = items;
-  lastRaw = JSON.stringify(data);
-  localStorage.setItem(KEY, lastRaw);
+/*
+ * Storage. Every save goes to two places:
+ *  - IndexedDB, with 'strict' durability: the browser writes it to disk right
+ *    away, so it survives the app being closed straight after a change. This is
+ *    the reliable copy.
+ *  - localStorage: synchronous, so the app can draw the list instantly on start.
+ *    Chrome writes it to disk only after a delay, so a change made just before
+ *    closing the app can be missing here.
+ * Each save carries a `rev` number; on start (and on coming back) whichever copy
+ * has the highest rev wins and the other is brought up to date.
+ */
+const revOf = (raw) => { try { return JSON.parse(raw)?.rev || 0; } catch { return 0; } };
+
+let dbPromise = null;
+function db() {
+  dbPromise ??= new Promise((resolve, reject) => {
+    const req = indexedDB.open('shopping-lists', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('kv');
+    req.onsuccess = () => {
+      const d = req.result;
+      d.onclose = () => { dbPromise = null; };
+      d.onversionchange = () => d.close();
+      resolve(d);
+    };
+    req.onerror = () => reject(req.error);
+  }).catch((err) => { dbPromise = null; throw err; });
+  return dbPromise;
 }
 
-// Another copy of the app (a browser tab, a second home-screen window) may have
-// saved while this one sat in the background. Suspended pages don't get the
-// `storage` event, so check again whenever we come back; otherwise the next
-// save here would write our stale copy over those changes.
+async function idbGet() {
+  const d = await db();
+  return new Promise((resolve, reject) => {
+    const req = d.transaction('kv').objectStore('kv').get(KEY);
+    req.onsuccess = () => resolve(req.result ?? null);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbPut(raw) {
+  const d = await db();
+  return new Promise((resolve, reject) => {
+    const tx = d.transaction('kv', 'readwrite', { durability: 'strict' });
+    tx.objectStore('kv').put(raw, KEY);
+    tx.oncomplete = resolve;
+    tx.onerror = tx.onabort = () => reject(tx.error);
+  });
+}
+
+function lsPut(raw) {
+  try { localStorage.setItem(KEY, raw); } catch { /* full or blocked: IndexedDB still has it */ }
+}
+
+function save() {
+  if (current) current.items = items;
+  data.rev = Math.max((data.rev || 0) + 1, Date.now());
+  lastRaw = JSON.stringify(data);
+  idbPut(lastRaw).catch(() => {});
+  lsPut(lastRaw);
+}
+
+// Picks up the newest saved copy. Runs on start (localStorage may have missed
+// the last change) and whenever the app comes back to the front (another copy
+// of the app, e.g. a browser tab, may have saved meanwhile; suspended pages
+// don't get the `storage` event, and saving our stale copy would undo that).
+let syncing = null;
 function syncFromStorage() {
-  if (drag || localStorage.getItem(KEY) === lastRaw) return;
-  data = load();
-  route({ keepScroll: true });
+  syncing ??= (async () => {
+    let fromDb = null;
+    try { fromDb = await idbGet(); } catch { /* no IndexedDB: localStorage only */ }
+    const fromLs = localStorage.getItem(KEY);
+    if (!fromDb && !fromLs && !lastRaw) { save(); return; } // first run: keep (migrated) ids stable
+    const best = revOf(fromDb) >= revOf(fromLs) ? fromDb : fromLs;
+    if (best && revOf(best) > revOf(lastRaw) && !drag) {
+      try {
+        const d = JSON.parse(best);
+        if (d && Array.isArray(d.lists)) {
+          data = d;
+          lastRaw = best;
+          route({ keepScroll: true });
+        }
+      } catch { /* corrupt copy: ignore it */ }
+    }
+    // Bring both copies up to date (also moves old data into IndexedDB).
+    const latest = lastRaw;
+    if (latest && fromDb !== latest && revOf(fromDb) <= revOf(latest)) idbPut(latest).catch(() => {});
+    if (latest && fromLs !== latest && revOf(fromLs) <= revOf(latest)) lsPut(latest);
+  })().finally(() => { syncing = null; });
+  return syncing;
 }
 
 const byId = (id) => items.find((it) => it.id === id);
@@ -716,7 +795,6 @@ async function removeItem(item) {
   save();
   render();
   showToast(`Deleted “${item.name}”`, 'Undo', () => {
-    syncFromStorage();
     const list = data.lists.find((l) => l.id === listId);
     if (!list) return;
     list.items.splice(Math.min(index, list.items.length), 0, item);
@@ -1106,7 +1184,7 @@ function endDrag(e) {
   cancelAnimationFrame(d.raf);
   suppressClickUntil = Date.now() + 400;
 
-  // Glide the row into its new slot, then commit the order.
+  // Glide the row into its new slot.
   let finalY = 0;
   if (d.to > d.from) for (let i = d.from + 1; i <= d.to; i++) finalY += d.geo[i].h;
   else for (let i = d.to; i < d.from; i++) finalY -= d.geo[i].h;
@@ -1114,17 +1192,16 @@ function endDrag(e) {
   d.li.classList.add('settling');
   d.li.style.translate = `0 ${finalY}px`;
 
+  if (d.to !== d.from) {
+    // Save straight away, before the settle animation.
+    const ids = d.geo.map((o) => o.el.dataset.id);
+    const [moved] = ids.splice(d.from, 1);
+    ids.splice(d.to, 0, moved);
+    setSectionOrder(d.list === doneList, ids.map(byId));
+    save();
+  }
   setTimeout(() => {
     d.list.classList.remove('sorting');
-    if (d.to !== d.from) {
-      // Put the new order of this section back into the same array slots this
-      // section occupied, so items in the other section keep their positions.
-      const ids = d.geo.map((o) => o.el.dataset.id);
-      const [moved] = ids.splice(d.from, 1);
-      ids.splice(d.to, 0, moved);
-      setSectionOrder(d.list === doneList, ids.map(byId));
-      save();
-    }
     render({ animate: false });
   }, 220);
 }
@@ -1163,6 +1240,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 }
 
 route();
+syncFromStorage();
 </script>
 </body>
 </html>
