@@ -751,19 +751,10 @@ function flushRender() {
   if (renderTimer) render();
 }
 
-// Ticking clears this week's amount. It's kept in memory so that unticking a
-// mis-tap (in this session) brings it back.
-const clearedWeek = new Map();
-
+// Ticking clears this week's amount for good; the item goes back to its usual one.
 function toggle(item) {
   item.done = !item.done;
-  if (item.done && item.week) {
-    clearedWeek.set(item.id, item.week);
-    item.week = '';
-  } else if (!item.done && clearedWeek.has(item.id)) {
-    item.week = clearedWeek.get(item.id);
-    clearedWeek.delete(item.id);
-  }
+  if (item.done) item.week = '';
   save();
   const li = rowEl(item.id);
   if (li) {
@@ -905,7 +896,6 @@ editDialog.addEventListener('close', () => {
   item.qty = $('editQty').value.trim();
   const week = $('editWeek').value.trim();
   item.week = week && week !== item.qty ? week : '';
-  clearedWeek.delete(item.id);
 
   const section = sectionOf(item);
   const from = section.indexOf(item);
@@ -937,7 +927,6 @@ $('menuBtn').addEventListener('click', () => {
 menuDialog.addEventListener('close', () => {
   if (menuDialog.returnValue === 'untickAll') {
     items.forEach((it) => { it.done = false; });
-    clearedWeek.clear();
     save();
     render();
   }
