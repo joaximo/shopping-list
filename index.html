@@ -16,6 +16,7 @@
   --muted: #8a8a8a;
   --line: #e4e4e4;
   --danger: #c62828;
+  --week: #e65100;
   color-scheme: light dark;
 }
 @media (prefers-color-scheme: dark) {
@@ -27,6 +28,7 @@
     --muted: #8a8a8a;
     --line: #2c2c2c;
     --danger: #ef5350;
+    --week: #ffa726;
   }
 }
 
@@ -154,7 +156,8 @@ main { padding-bottom: calc(48px + env(safe-area-inset-bottom)); }
   background: linear-gradient(currentColor, currentColor) no-repeat 0 55% / 0 2px;
   transition: background-size .3s cubic-bezier(.2, .8, .2, 1);
 }
-.qty { color: var(--muted); white-space: nowrap; }
+.qty { color: var(--muted); white-space: nowrap; padding: 10px 0 10px 10px; margin: -10px 0; }
+.qty.week { color: var(--week); font-weight: 600; }
 .edit {
   border: 0; background: none; color: var(--muted);
   font-size: 1.15rem; padding: 0 16px;
@@ -253,6 +256,10 @@ dialog .primary { background: var(--accent); color: #fff; }
 dialog .danger { background: none; color: var(--danger); }
 .actions { display: flex; gap: 8px; margin-top: 18px; }
 .actions.column { flex-direction: column; }
+dialog .row { display: flex; gap: 10px; }
+dialog .row label { flex: 1; min-width: 0; }
+dialog label small { color: var(--muted); }
+#editWeek { color: var(--week); }
 dialog .note { margin: 0; font-size: .95rem; color: var(--muted); }
 .spacer { flex: 1; }
 #menuDialog button, #listMenuDialog button { display: block; width: 100%; margin-bottom: 8px; text-align: left; }
@@ -325,7 +332,11 @@ dialog .note { margin: 0; font-size: .95rem; color: var(--muted); }
     <form method="dialog">
       <h3>Edit item</h3>
       <label>Item <input id="editName" required></label>
-      <label>Quantity <input id="editQty"></label>
+      <div class="row">
+        <label>Usual qty <input id="editQty"></label>
+        <label>This week <input id="editWeek" placeholder="usual"></label>
+      </div>
+      <label id="editPosLabel">Position <input id="editPos" type="number" inputmode="numeric" min="1" step="1"></label>
       <div class="actions">
         <button type="button" id="deleteBtn" class="danger">Delete</button>
         <span class="spacer"></span>
@@ -367,7 +378,10 @@ dialog .note { margin: 0; font-size: .95rem; color: var(--muted); }
 'use strict';
 
 /*
- * Data: { lists: [ { id, name, items: [ { id, name, qty, done } ] } ] }
+ * Data: { lists: [ { id, name, items: [ { id, name, qty, week, done } ] } ] }
+ *
+ * `qty` is what you usually buy; `week` (optional) overrides it for this shopping
+ * trip only and is cleared when the item is ticked.
  *
  * Inside a list, `items` is ONE array whose order is each item's permanent position.
  * Ticking an item only flips `done`; it never moves in the array.
@@ -381,14 +395,16 @@ const $ = (id) => document.getElementById(id);
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 const sameName = (a, b) => a.toLowerCase() === b.toLowerCase();
 
+let lastRaw = null;  // what this page last read from / wrote to storage
 let data = load();
 let current = null; // the open list, or null on the home screen
 let items = [];     // current.items
-if (!localStorage.getItem(KEY)) localStorage.setItem(KEY, JSON.stringify(data)); // keep migrated ids stable
+if (!localStorage.getItem(KEY)) save(); // keep migrated ids stable
 
 function load() {
   try {
-    const d = JSON.parse(localStorage.getItem(KEY));
+    lastRaw = localStorage.getItem(KEY);
+    const d = JSON.parse(lastRaw);
     if (d && Array.isArray(d.lists)) return d;
   } catch { /* fall through */ }
 
@@ -403,7 +419,18 @@ function load() {
 
 function save() {
   if (current) current.items = items;
-  localStorage.setItem(KEY, JSON.stringify(data));
+  lastRaw = JSON.stringify(data);
+  localStorage.setItem(KEY, lastRaw);
+}
+
+// Another copy of the app (a browser tab, a second home-screen window) may have
+// saved while this one sat in the background. Suspended pages don't get the
+// `storage` event, so check again whenever we come back; otherwise the next
+// save here would write our stale copy over those changes.
+function syncFromStorage() {
+  if (drag || localStorage.getItem(KEY) === lastRaw) return;
+  data = load();
+  route({ keepScroll: true });
 }
 
 const byId = (id) => items.find((it) => it.id === id);
@@ -419,7 +446,7 @@ function flash(id) {
 // ---------- Navigation (#list/<id> = a list, otherwise home) ----------
 // Using the URL hash means the phone's back button returns to the home screen.
 
-function route() {
+function route({ keepScroll = false } = {}) {
   const m = location.hash.match(/^#list\/(.+)$/);
   const list = m && data.lists.find((l) => l.id === decodeURIComponent(m[1]));
   current = list || null;
@@ -434,7 +461,7 @@ function route() {
     document.title = 'Shopping Lists';
     renderHome();
   }
-  window.scrollTo(0, 0);
+  if (!keepScroll) window.scrollTo(0, 0);
 }
 window.addEventListener('popstate', route);
 window.addEventListener('hashchange', route);
@@ -564,8 +591,14 @@ function row(item) {
     <button class="edit" aria-label="Edit">✎</button>`;
   li.querySelector('.toggle').setAttribute('aria-pressed', !!item.done);
   li.querySelector('.txt').textContent = item.name;
-  li.querySelector('.qty').textContent = item.qty;
+  showQty(li.querySelector('.qty'), item);
   return li;
+}
+
+function showQty(el, item) {
+  el.textContent = item.week || item.qty;
+  el.classList.toggle('week', !!item.week);
+  el.title = item.week ? `This week (usually ${item.qty || '—'})` : '';
 }
 
 // Everything that can shift position when the list changes.
@@ -631,13 +664,25 @@ function flushRender() {
   if (renderTimer) render();
 }
 
+// Ticking clears this week's amount. It's kept in memory so that unticking a
+// mis-tap (in this session) brings it back.
+const clearedWeek = new Map();
+
 function toggle(item) {
   item.done = !item.done;
+  if (item.done && item.week) {
+    clearedWeek.set(item.id, item.week);
+    item.week = '';
+  } else if (!item.done && clearedWeek.has(item.id)) {
+    item.week = clearedWeek.get(item.id);
+    clearedWeek.delete(item.id);
+  }
   save();
   const li = rowEl(item.id);
   if (li) {
     li.classList.toggle('is-done', item.done);
     li.querySelector('.toggle').setAttribute('aria-pressed', item.done);
+    showQty(li.querySelector('.qty'), item);
   }
   scheduleRender();
 }
@@ -645,7 +690,7 @@ function toggle(item) {
 // Deleting slides the row away and offers Undo instead of asking first.
 async function removeItem(item) {
   flushRender();
-  const list = current;
+  const listId = current.id;
   const index = items.indexOf(item);
   if (index < 0) return;
   const li = rowEl(item.id);
@@ -659,13 +704,16 @@ async function removeItem(item) {
       { duration: 280, easing: 'cubic-bezier(.4, 0, .6, 1)', fill: 'forwards' }
     ).finished.catch(() => {});
   }
-  items = items.filter((it) => it !== item);
+  items = items.filter((it) => it.id !== item.id);
   save();
   render();
   showToast(`Deleted “${item.name}”`, 'Undo', () => {
+    syncFromStorage();
+    const list = data.lists.find((l) => l.id === listId);
+    if (!list) return;
     list.items.splice(Math.min(index, list.items.length), 0, item);
     if (list === current) items = list.items;
-    localStorage.setItem(KEY, JSON.stringify(data));
+    save();
     if (list === current) { render({ enter: item.id }); flash(item.id); }
     else if (!current) renderHome();
   });
@@ -724,40 +772,71 @@ $('addForm').addEventListener('submit', (e) => {
   document.activeElement?.blur();
 });
 
-// Tap a row to tick / untick it; ✎ edits.
+// Tap a row to tick / untick it; ✎ or the quantity edits.
 $('listMain').addEventListener('click', (e) => {
   if (Date.now() < suppressClickUntil) return; // the tail end of a drag
   const li = e.target.closest('li');
   const item = li && byId(li.dataset.id);
   if (!item) return;
 
-  if (e.target.closest('.edit')) openEdit(item);
+  if (e.target.closest('.edit, .qty')) openEdit(item);
   else toggle(item);
 });
 
 const editDialog = $('editDialog');
-let editing = null;
+let editing = null; // id of the item being edited
+
+// Items in the same section (to buy / done) as `item`, in screen order.
+const sectionOf = (item) => items.filter((it) => !!it.done === !!item.done);
+
+// Puts a section's new order back into the array slots that section occupies,
+// so items in the other section keep their positions.
+function setSectionOrder(sectionDone, newOrder) {
+  let k = 0;
+  items = items.map((it) => (!!it.done === sectionDone ? newOrder[k++] : it));
+}
 
 function openEdit(item) {
-  editing = item;
+  flushRender();
+  editing = item.id;
+  const section = sectionOf(item);
   $('editName').value = item.name;
   $('editQty').value = item.qty;
+  $('editWeek').value = item.week || '';
+  $('editPos').value = section.indexOf(item) + 1;
+  $('editPos').max = section.length;
+  $('editPosLabel').firstChild.textContent = `Position (1–${section.length}${item.done ? ', done' : ''}) `;
   editDialog.returnValue = '';
   editDialog.showModal();
 }
 
 editDialog.addEventListener('close', () => {
-  if (editDialog.returnValue === 'save' && editing) {
-    editing.name = $('editName').value.trim() || editing.name;
-    editing.qty = $('editQty').value.trim();
-    save();
-    render();
-  }
+  const item = editing && byId(editing);
   editing = null;
+  if (editDialog.returnValue !== 'save' || !item) return;
+  flushRender();
+  item.name = $('editName').value.trim() || item.name;
+  item.qty = $('editQty').value.trim();
+  const week = $('editWeek').value.trim();
+  item.week = week && week !== item.qty ? week : '';
+  clearedWeek.delete(item.id);
+
+  const section = sectionOf(item);
+  const from = section.indexOf(item);
+  const pos = parseInt($('editPos').value, 10);
+  const to = Number.isFinite(pos) ? Math.max(1, Math.min(section.length, pos)) - 1 : from;
+  if (to !== from) {
+    section.splice(from, 1);
+    section.splice(to, 0, item);
+    setSectionOrder(!!item.done, section);
+  }
+  save();
+  render();
+  if (to !== from) flash(item.id);
 });
 
 $('deleteBtn').addEventListener('click', () => {
-  const item = editing;
+  const item = editing && byId(editing);
   editDialog.close();
   if (item) removeItem(item);
 });
@@ -772,6 +851,7 @@ $('menuBtn').addEventListener('click', () => {
 menuDialog.addEventListener('close', () => {
   if (menuDialog.returnValue === 'untickAll') {
     items.forEach((it) => { it.done = false; });
+    clearedWeek.clear();
     save();
     render();
   }
@@ -1034,10 +1114,7 @@ function endDrag(e) {
       const ids = d.geo.map((o) => o.el.dataset.id);
       const [moved] = ids.splice(d.from, 1);
       ids.splice(d.to, 0, moved);
-      const newOrder = ids.map(byId);
-      const sectionDone = d.list === doneList;
-      let k = 0;
-      items = items.map((it) => (!!it.done === sectionDone ? newOrder[k++] : it));
+      setSectionOrder(d.list === doneList, ids.map(byId));
       save();
     }
     render({ animate: false });
@@ -1059,9 +1136,13 @@ document.querySelectorAll('dialog').forEach((dlg) => {
 });
 
 // Keep several open tabs in sync.
-window.addEventListener('storage', (e) => {
-  if (e.key === KEY) { data = load(); route(); }
-});
+window.addEventListener('storage', (e) => { if (e.key === KEY) syncFromStorage(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) syncFromStorage(); });
+window.addEventListener('pageshow', syncFromStorage);
+window.addEventListener('focus', syncFromStorage);
+
+// Ask the browser not to clear our saved data when the phone is low on space.
+navigator.storage?.persist?.().catch(() => {});
 
 // Offline support. The app opens from the copy saved on the phone; sw.js fetches
 // any new version in the background. Ask it whether one arrived, to offer a reload.
